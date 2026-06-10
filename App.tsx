@@ -13,8 +13,8 @@ import {
   useAudioRecorderState,
 } from 'expo-audio';
 import type { RecorderState } from 'expo-audio';
-import Feather from 'expo/node_modules/@expo/vector-icons/Feather';
-import MaterialIcons from 'expo/node_modules/@expo/vector-icons/MaterialIcons';
+import Feather from '@expo/vector-icons/Feather';
+import MaterialIcons from '@expo/vector-icons/MaterialIcons';
 import { StatusBar } from 'expo-status-bar';
 import LottieView from 'lottie-react-native';
 import { WebView } from 'react-native-webview';
