@@ -311,6 +311,28 @@ export async function ignoreWorkspaceSchedule(scheduleId: string) {
   );
 }
 
+export async function deleteWorkspaceSchedule(scheduleId: string) {
+  return requestScheduleJson(
+    `/${encodeURIComponent(scheduleId)}`,
+    '일정을 삭제하지 못했습니다.',
+    { method: 'DELETE' },
+  );
+}
+
+export async function updateWorkspaceSchedule(scheduleId: string, updates: { title: string; note?: string }) {
+  return requestScheduleJson(
+    `/${encodeURIComponent(scheduleId)}`,
+    '일정을 수정하지 못했습니다.',
+    {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(updates),
+    },
+  );
+}
+
 export function getWorkspaceAssetUrl(path?: string | null) {
   if (!path) return undefined;
   if (/^(file|blob):/i.test(path)) return path;

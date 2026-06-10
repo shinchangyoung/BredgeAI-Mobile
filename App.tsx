@@ -46,6 +46,8 @@ import {
   getWorkspaceSession,
   getWorkspaceTree,
   ignoreWorkspaceSchedule,
+  deleteWorkspaceSchedule,
+  updateWorkspaceSchedule,
   transcribeWorkspaceRecording,
   uploadWorkspaceRecording,
   type WorkspaceScheduleItem,
@@ -892,6 +894,7 @@ export default function App() {
   const [uploadDestinationError, setUploadDestinationError] = useState<string | null>(null);
   const [isUploadingToDestination, setIsUploadingToDestination] = useState(false);
   const [draftSessionTitle, setDraftSessionTitle] = useState('');
+  const [highlightTranscriptId, setHighlightTranscriptId] = useState<string | null>(null);
   const [draftSessionTag, setDraftSessionTag] = useState(fileTags[0]);
   const [draftSessionColor, setDraftSessionColor] = useState(fileColors[0]);
   const [isCustomTagInputOpen, setIsCustomTagInputOpen] = useState(false);
@@ -1018,6 +1021,32 @@ export default function App() {
     }
   };
 
+  const editCalendarSchedule = async (scheduleId: string, title: string, note: string) => {
+    setCalendarSchedules((currentSchedules) =>
+      sortMobileSchedules(
+        currentSchedules.map((schedule) =>
+          schedule.id === scheduleId ? { ...schedule, title, note } : schedule
+        )
+      )
+    );
+    try {
+      await updateWorkspaceSchedule(scheduleId, { title, note });
+    } catch (error) {
+      console.warn('API update failed, updating locally only:', error);
+    }
+  };
+
+  const deleteCalendarSchedule = async (scheduleId: string) => {
+    setCalendarSchedules((currentSchedules) =>
+      currentSchedules.filter((schedule) => schedule.id !== scheduleId)
+    );
+    try {
+      await deleteWorkspaceSchedule(scheduleId);
+    } catch (error) {
+      console.warn('API delete failed, deleting locally only:', error);
+    }
+  };
+
   const loadWorkspaceData = useCallback(() => {
     setWorkspaceStatus('loading');
     getWorkspaceTree()
@@ -1035,7 +1064,7 @@ export default function App() {
         setWorkspaceError(null);
       })
       .catch((error) => {
-        setWorkspaceStatus('error');
+        setWorkspaceStatus('fallback');
         setWorkspaceError(error instanceof Error ? error.message : '워크스페이스를 불러오지 못했습니다.');
       });
   }, []);
@@ -1050,6 +1079,30 @@ export default function App() {
     const sub = DeviceEventEmitter.addListener('globalRefresh', loadGlobalData);
     return () => sub.remove();
   }, [loadGlobalData]);
+
+  useEffect(() => {
+    const sub = DeviceEventEmitter.addListener('openScheduleRecording', (schedule: MobileScheduleItem) => {
+      setSelectedSessionId(schedule.workspaceFileId);
+      setTimeout(() => {
+        DeviceEventEmitter.emit('openRecordingInternal', schedule);
+      }, 150);
+    });
+    return () => sub.remove();
+  }, []);
+
+  useEffect(() => {
+    const sub = DeviceEventEmitter.addListener('openRecordingInternal', (schedule: MobileScheduleItem) => {
+      const session = sessions.find((s) => s.id === schedule.workspaceFileId);
+      if (session && schedule.recordingId) {
+        const recording = session.recordings?.find((r) => r.id === schedule.recordingId);
+        if (recording) {
+          setSelectedRecordingSource(recording);
+          setHighlightTranscriptId(schedule.transcriptId);
+        }
+      }
+    });
+    return () => sub.remove();
+  }, [sessions]);
 
   useEffect(() => {
     let isMounted = true;
@@ -1857,6 +1910,8 @@ export default function App() {
               onIgnoreSchedule={(scheduleId) => {
                 void updateCalendarScheduleStatus(scheduleId, 'ignored');
               }}
+              onEditSchedule={editCalendarSchedule}
+              onDeleteSchedule={deleteCalendarSchedule}
               onOpenSession={openSession}
               onOpenVoiceSaveModal={(sourceId) => {
                 setVoiceSaveError(null);
@@ -1893,7 +1948,11 @@ export default function App() {
           )}
 
           <RecordingSourcePanel
-            onClose={() => setSelectedRecordingSource(null)}
+            highlightTranscriptId={highlightTranscriptId}
+            onClose={() => {
+              setSelectedRecordingSource(null);
+              setHighlightTranscriptId(null);
+            }}
             onDeleteRecording={(recordingId) => {
               void deleteRecordingSource(recordingId);
             }}
@@ -2085,6 +2144,8 @@ function HomeScreen({
   onChangeTab,
   onConfirmSchedule,
   onIgnoreSchedule,
+  onEditSchedule,
+  onDeleteSchedule,
   onOpenSession,
   onOpenVoiceSaveModal,
   onRemoveVoiceSource,
@@ -2106,6 +2167,8 @@ function HomeScreen({
   onChangeTab: (tab: HomeTab) => void;
   onConfirmSchedule: (scheduleId: string) => void;
   onIgnoreSchedule: (scheduleId: string) => void;
+  onEditSchedule: (scheduleId: string, title: string, note: string) => void;
+  onDeleteSchedule: (scheduleId: string) => void;
   onOpenSession: (sessionId: string) => void;
   onOpenVoiceSaveModal: (sourceId: string) => void;
   onRemoveVoiceSource: (sourceId: string) => void;
@@ -2272,6 +2335,8 @@ function HomeScreen({
               isRefreshing={isCalendarRefreshing}
               onConfirmSchedule={onConfirmSchedule}
               onIgnoreSchedule={onIgnoreSchedule}
+              onEditSchedule={onEditSchedule}
+              onDeleteSchedule={onDeleteSchedule}
               onOpenSession={onOpenSession}
               onRefresh={onRefreshCalendar}
               schedules={calendarSchedules}
@@ -2734,6 +2799,7 @@ function RecordingSourcePanel({
   recording,
   sessionId,
   visible,
+  highlightTranscriptId,
 }: {
   onClose: () => void;
   onDeleteRecording: (recordingId: string) => void;
@@ -2742,6 +2808,7 @@ function RecordingSourcePanel({
   recording: SessionRecordingFile | null;
   sessionId: string | null;
   visible: boolean;
+  highlightTranscriptId?: string | null;
 }) {
   const { height } = useWindowDimensions();
   const audioSource = recording?.audioUrl ? { uri: recording.audioUrl } : null;
@@ -2756,6 +2823,8 @@ function RecordingSourcePanel({
   const titleInputRef = useRef<TextInput>(null);
   const sourceSheetY = useRef(new Animated.Value(height)).current;
   const sourceSheetCurrentY = useRef(height);
+  const transcriptScrollViewRef = useRef<ScrollView>(null);
+  const transcriptLayouts = useRef<{ [key: string]: number }>({});
 
   const fallbackDuration = parseDurationLabel(recording?.durationLabel);
   const duration = playerStatus.duration > 0 ? playerStatus.duration : fallbackDuration;
@@ -2829,9 +2898,20 @@ function RecordingSourcePanel({
 
     sourceSheetCurrentY.current = hiddenY;
     sourceSheetY.setValue(hiddenY);
-    snapSourcePanelTo(collapsedY, false);
+    
+    if (highlightTranscriptId) {
+      snapSourcePanelTo(expandedY, true);
+      setTimeout(() => {
+        const y = transcriptLayouts.current[highlightTranscriptId];
+        if (y !== undefined) {
+          transcriptScrollViewRef.current?.scrollTo({ y: Math.max(0, y - 50), animated: true });
+        }
+      }, 400);
+    } else {
+      snapSourcePanelTo(collapsedY, false);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [collapsedY, hiddenY, recording?.id, visible]);
+  }, [collapsedY, expandedY, hiddenY, recording?.id, visible, highlightTranscriptId]);
 
   if (!recording) {
     return null;
@@ -3072,6 +3152,7 @@ function RecordingSourcePanel({
 
           {transcriptLines.length > 0 ? (
             <ScrollView
+              ref={transcriptScrollViewRef}
               bounces
               showsVerticalScrollIndicator={false}
               style={[styles.transcriptScroll, isPanelExpanded && { maxHeight: Math.max(260, height - expandedY - 250) }]}>
@@ -3079,7 +3160,14 @@ function RecordingSourcePanel({
                 const isActiveLine = line.id === activeTranscriptLineId;
 
                 return (
-                  <Pressable key={line.id} onPress={() => playTranscriptLine(line)} style={styles.transcriptLineBlock}>
+                  <Pressable 
+                    key={line.id} 
+                    onPress={() => playTranscriptLine(line)} 
+                    onLayout={(e) => { transcriptLayouts.current[line.id] = e.nativeEvent.layout.y; }}
+                    style={[
+                      styles.transcriptLineBlock,
+                      highlightTranscriptId === line.id && { backgroundColor: '#EEF4FF', borderRadius: 8, paddingHorizontal: 6, paddingVertical: 4, marginHorizontal: -6 }
+                    ]}>
                     <Text style={[styles.transcriptLineTime, isActiveLine && styles.transcriptLineTimeActive]}>
                       {line.time}
                     </Text>
@@ -3315,6 +3403,8 @@ function CalendarTab({
   isRefreshing,
   onConfirmSchedule,
   onIgnoreSchedule,
+  onEditSchedule,
+  onDeleteSchedule,
   onOpenSession,
   onRefresh,
   schedules,
@@ -3325,6 +3415,8 @@ function CalendarTab({
   isRefreshing: boolean;
   onConfirmSchedule: (scheduleId: string) => void;
   onIgnoreSchedule: (scheduleId: string) => void;
+  onEditSchedule: (scheduleId: string, title: string, note: string) => void;
+  onDeleteSchedule: (scheduleId: string) => void;
   onOpenSession: (sessionId: string) => void;
   onRefresh: () => void;
   schedules: MobileScheduleItem[];
@@ -3335,10 +3427,13 @@ function CalendarTab({
   const todayKey = formatDateKey(today);
   const [activeMonthDate, setActiveMonthDate] = useState(new Date(today.getFullYear(), today.getMonth(), 1));
   const [selectedDateKey, setSelectedDateKey] = useState(todayKey);
+  const [activeActionSchedule, setActiveActionSchedule] = useState<MobileScheduleItem | null>(null);
+  const [isEditingSchedule, setIsEditingSchedule] = useState(false);
   const visibleSchedules = sortMobileSchedules(schedules.filter((schedule) => schedule.status !== 'ignored'));
   const calendarDays = buildCalendarDays(activeMonthDate, visibleSchedules);
   const selectedSchedules = visibleSchedules.filter((schedule) => schedule.dateKey === selectedDateKey);
   const upcomingSchedules = visibleSchedules.filter((schedule) => schedule.dateKey >= todayKey).slice(0, 5);
+  const pendingSchedules = visibleSchedules.filter((schedule) => schedule.status === 'pending');
   const isLoading = status === 'loading';
   const currentMonthLabel = `${activeMonthDate.getFullYear()}년 ${activeMonthDate.getMonth() + 1}월`;
 
@@ -3379,16 +3474,9 @@ function CalendarTab({
         <View>
           <Text style={styles.calendarTitle}>캘린더</Text>
           <Text style={styles.calendarSubtitle}>
-            {isLoading ? '웹 일정 데이터를 불러오는 중...' : `${visibleSchedules.length}개 일정 · 웹 DB 동기화`}
+            {isLoading ? '웹 일정 데이터를 불러오는 중...' : `${visibleSchedules.length}개 일정`}
           </Text>
         </View>
-
-        <Pressable
-          disabled={isRefreshing}
-          onPress={onRefresh}
-          style={[styles.calendarRefreshButton, isRefreshing && styles.calendarRefreshButtonDisabled]}>
-          <Feather color="#202329" name="refresh-cw" size={18} strokeWidth={2.5} />
-        </Pressable>
       </View>
 
       {status === 'fallback' ? (
@@ -3461,7 +3549,6 @@ function CalendarTab({
       <View style={styles.calendarSelectedSection}>
         <View style={styles.calendarSectionHeader}>
           <Text style={styles.calendarSectionTitle}>{formatKoreanDateLabel(selectedDateKey)}</Text>
-          <Text style={styles.calendarSectionMeta}>{selectedSchedules.length}개 일정</Text>
         </View>
 
         {selectedSchedules.length > 0 ? (
@@ -3471,6 +3558,7 @@ function CalendarTab({
               onConfirm={onConfirmSchedule}
               onIgnore={onIgnoreSchedule}
               onOpenSession={onOpenSession}
+              onOpenActionMenu={setActiveActionSchedule}
               schedule={schedule}
               updatingScheduleId={updatingScheduleId}
             />
@@ -3481,12 +3569,33 @@ function CalendarTab({
             <Text style={styles.calendarEmptyTitle}>
               {isLoading ? '일정을 불러오는 중입니다.' : '선택한 날짜의 일정이 없습니다.'}
             </Text>
-            <Text style={styles.calendarEmptyDescription}>
-              웹에서 저장되거나 확정한 일정이 있으면 이 캘린더에 함께 표시됩니다.
-            </Text>
           </View>
         )}
       </View>
+
+      {pendingSchedules.length > 0 ? (
+        <View style={[styles.calendarUpcomingSection, upcomingSchedules.length > 0 && { paddingBottom: 0 }]}>
+          <Text style={styles.calendarSectionTitle}>확인 대기 일정</Text>
+          <View style={styles.calendarUpcomingList}>
+            {pendingSchedules.map((schedule) => (
+              <Pressable
+                key={`pending-${schedule.id}`}
+                onPress={() => {
+                  const date = parseDateKey(schedule.dateKey);
+                  setSelectedDateKey(schedule.dateKey);
+                  setActiveMonthDate(new Date(date.getFullYear(), date.getMonth(), 1));
+                }}
+                style={styles.calendarUpcomingItem}>
+                <Text style={[styles.calendarUpcomingDate, { color: '#F97316' }]}>{schedule.dateKey.slice(5).replace('-', '.')}</Text>
+                <Text numberOfLines={1} style={styles.calendarUpcomingTitle}>
+                  {schedule.title}
+                </Text>
+                <Text style={[styles.calendarUpcomingStatus, { color: '#F97316' }]}>확인 대기</Text>
+              </Pressable>
+            ))}
+          </View>
+        </View>
+      ) : null}
 
       {upcomingSchedules.length > 0 ? (
         <View style={styles.calendarUpcomingSection}>
@@ -3511,7 +3620,166 @@ function CalendarTab({
           </View>
         </View>
       ) : null}
+
+      {/* Schedule Action Menu Modal */}
+      {activeActionSchedule && (
+        <ScheduleActionMenu
+          onClose={() => setActiveActionSchedule(null)}
+          onDelete={(sch) => {
+            setActiveActionSchedule(null);
+            Alert.alert(
+              '일정 삭제',
+              '정말 이 일정을 삭제하시겠습니까?',
+              [
+                { text: '취소', style: 'cancel' },
+                {
+                  text: '삭제',
+                  style: 'destructive',
+                  onPress: () => onDeleteSchedule(sch.id),
+                },
+              ],
+              { cancelable: true }
+            );
+          }}
+          onEdit={(sch) => {
+            setIsEditingSchedule(true);
+          }}
+          schedule={activeActionSchedule}
+        />
+      )}
+
+      {/* Edit Schedule Modal */}
+      {isEditingSchedule && activeActionSchedule && (
+        <EditScheduleModal
+          onCancel={() => {
+            setIsEditingSchedule(false);
+            setActiveActionSchedule(null);
+          }}
+          onSave={(scheduleId, title, note) => {
+            onEditSchedule(scheduleId, title, note);
+            setIsEditingSchedule(false);
+            setActiveActionSchedule(null);
+          }}
+          schedule={activeActionSchedule}
+        />
+      )}
     </View>
+  );
+}
+
+function ScheduleActionMenu({
+  onClose,
+  onDelete,
+  onEdit,
+  schedule,
+}: {
+  onClose: () => void;
+  onDelete: (schedule: MobileScheduleItem) => void;
+  onEdit: (schedule: MobileScheduleItem) => void;
+  schedule: MobileScheduleItem | null;
+}) {
+  if (!schedule) {
+    return null;
+  }
+
+  return (
+    <Modal animationType="fade" transparent visible onRequestClose={onClose}>
+      <View style={styles.resourceActionLayer}>
+        <Pressable accessibilityLabel="일정 메뉴 닫기" onPress={onClose} style={styles.resourceActionBackdrop} />
+
+        <View style={styles.resourceActionCard}>
+          <Text numberOfLines={1} style={styles.resourceActionTitle}>
+            {schedule.title}
+          </Text>
+
+          <Pressable onPress={() => onEdit(schedule)} style={styles.resourceActionItem}>
+            <MaterialIcons color="#202329" name="edit" size={21} />
+            <Text style={styles.resourceActionText}>일정 수정</Text>
+          </Pressable>
+
+          <View style={styles.resourceActionDivider} />
+
+          <Pressable onPress={() => onDelete(schedule)} style={styles.resourceActionItem}>
+            <MaterialIcons color="#D92D20" name="delete" size={21} />
+            <Text style={styles.resourceActionDangerText}>일정 삭제</Text>
+          </Pressable>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+function EditScheduleModal({
+  onCancel,
+  onSave,
+  schedule,
+}: {
+  onCancel: () => void;
+  onSave: (scheduleId: string, title: string, note: string) => void;
+  schedule: MobileScheduleItem | null;
+}) {
+  const [draftTitle, setDraftTitle] = useState(schedule?.title ?? '');
+  const [draftNote, setDraftNote] = useState(schedule?.note ?? '');
+
+  useEffect(() => {
+    if (schedule) {
+      setDraftTitle(schedule.title);
+      setDraftNote(schedule.note ?? '');
+    }
+  }, [schedule]);
+
+  if (!schedule) {
+    return null;
+  }
+
+  const canSave = draftTitle.trim().length > 0;
+
+  return (
+    <Modal animationType="fade" transparent visible onRequestClose={onCancel}>
+      <View style={styles.resourceActionLayer}>
+        <Pressable accessibilityLabel="일정 수정 닫기" onPress={onCancel} style={styles.resourceActionBackdrop} />
+
+        <View style={styles.renameResourceCard}>
+          <Text style={styles.renameResourceTitle}>일정 수정</Text>
+
+          <Text style={{ fontSize: 13, fontWeight: '700', color: '#6B7280', marginTop: 12, marginBottom: -6 }}>일정 제목</Text>
+          <TextInput
+            maxLength={80}
+            onChangeText={setDraftTitle}
+            placeholder="일정 제목 입력"
+            placeholderTextColor="#9AA2B1"
+            returnKeyType="done"
+            selectTextOnFocus
+            style={styles.renameResourceInput}
+            value={draftTitle}
+          />
+
+          <Text style={{ fontSize: 13, fontWeight: '700', color: '#6B7280', marginTop: 16, marginBottom: -6 }}>메모 / 내용</Text>
+          <TextInput
+            maxLength={200}
+            multiline
+            numberOfLines={3}
+            onChangeText={setDraftNote}
+            placeholder="메모 입력"
+            placeholderTextColor="#9AA2B1"
+            style={[styles.renameResourceInput, { height: 100, paddingTop: 12, textAlignVertical: 'top' }]}
+            value={draftNote}
+          />
+
+          <View style={styles.renameResourceActions}>
+            <Pressable onPress={onCancel} style={styles.renameResourceCancelButton}>
+              <Text style={styles.renameResourceCancelText}>취소</Text>
+            </Pressable>
+            <Pressable
+              disabled={!canSave}
+              onPress={() => onSave(schedule.id, draftTitle, draftNote)}
+              style={[styles.renameResourceSaveButton, !canSave && styles.renameResourceSaveButtonDisabled]}>
+              <Text style={styles.renameResourceSaveText}>저장</Text>
+            </Pressable>
+          </View>
+        </View>
+      </View>
+    </Modal>
   );
 }
 
@@ -3519,29 +3787,37 @@ function MobileScheduleCard({
   onConfirm,
   onIgnore,
   onOpenSession,
+  onOpenActionMenu,
   schedule,
   updatingScheduleId,
 }: {
   onConfirm: (scheduleId: string) => void;
   onIgnore: (scheduleId: string) => void;
   onOpenSession: (sessionId: string) => void;
+  onOpenActionMenu: (schedule: MobileScheduleItem) => void;
   schedule: MobileScheduleItem;
   updatingScheduleId: string | null;
 }) {
   const isUpdating = updatingScheduleId === schedule.id;
   const isPending = schedule.status === 'pending';
   const canOpenSession = Boolean(schedule.workspaceFileId);
+  const showSourceText = (() => {
+    if (!schedule.sourceText) return false;
+    if (!schedule.note) return true;
+    const normSource = schedule.sourceText.replace(/['"“‘”’\s.,!?]/g, '');
+    const normNote = schedule.note.replace(/['"“‘”’\s.,!?]/g, '');
+    return normSource !== normNote;
+  })();
 
   return (
     <View style={[styles.scheduleCard, isPending && styles.scheduleCardPending]}>
       <View style={styles.scheduleCardTopRow}>
-        <View style={styles.scheduleTypeChip}>
-          <MaterialIcons color="#2563EB" name={schedule.type === 'meeting' ? 'groups' : 'event-note'} size={15} />
-          <Text style={styles.scheduleTypeText}>{schedule.typeLabel}</Text>
-        </View>
         <Text style={[styles.scheduleStatusText, isPending && styles.scheduleStatusPendingText]}>
           {getScheduleStatusLabel(schedule.status)}
         </Text>
+        <Pressable onPress={() => onOpenActionMenu(schedule)} style={styles.scheduleMoreButton}>
+          <Feather color="#7E8797" name="more-horizontal" size={18} strokeWidth={2.5} />
+        </Pressable>
       </View>
 
       <Text numberOfLines={2} style={styles.scheduleCardTitle}>
@@ -3561,7 +3837,7 @@ function MobileScheduleCard({
         </Text>
       ) : null}
 
-      {schedule.sourceText ? (
+      {showSourceText ? (
         <Text numberOfLines={2} style={styles.scheduleSourceText}>
           “{schedule.sourceText}”
         </Text>
@@ -3586,7 +3862,7 @@ function MobileScheduleCard({
         ) : null}
 
         {canOpenSession ? (
-          <Pressable onPress={() => onOpenSession(schedule.workspaceFileId)} style={styles.scheduleOpenButton}>
+          <Pressable onPress={() => DeviceEventEmitter.emit('openScheduleRecording', schedule)} style={styles.scheduleOpenButton}>
             <Text style={styles.scheduleOpenText}>파일 열기</Text>
           </Pressable>
         ) : null}
@@ -3613,7 +3889,7 @@ function VoiceSourceTab({
       <View style={styles.voiceSourceHeader}>
         <Text style={styles.voiceSourceTitle}>음성소스</Text>
         <Text style={styles.voiceSourceSubtitle}>
-          {voiceSources.length}개 항목 · 세션과 폴더를 나중에 지정할 수 있어요.
+          {voiceSources.length}개 항목
         </Text>
       </View>
 
@@ -3624,9 +3900,6 @@ function VoiceSourceTab({
             <View style={styles.voiceSourceEmptySlash} />
           </View>
           <Text style={styles.voiceSourceEmptyTitle}>저장된 음성소스가 없습니다.</Text>
-          <Text style={styles.voiceSourceEmptyDescription}>
-            최근 탭에서 녹음을 종료하면 세션이 지정되지 않은 음성 파일이 여기에 저장됩니다.
-          </Text>
         </View>
       ) : (
         voiceSources.map((source) => (
@@ -6662,7 +6935,8 @@ const styles = StyleSheet.create({
     shadowRadius: 14,
   },
   scheduleCardPending: {
-    borderColor: '#FED7AA',
+    backgroundColor: '#FFF9E6',
+    borderColor: '#FDE68A',
   },
   scheduleCardTopRow: {
     alignItems: 'center',
@@ -6694,6 +6968,10 @@ const styles = StyleSheet.create({
   },
   scheduleStatusPendingText: {
     color: '#F97316',
+  },
+  scheduleMoreButton: {
+    padding: 4,
+    marginRight: -4,
   },
   scheduleCardTitle: {
     color: '#202329',
